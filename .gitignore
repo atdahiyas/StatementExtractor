@@ -1,0 +1,10 @@
+.DS_Store
+.venv/
+__pycache__/
+build/
+dist/
+outputs/
+InputFiles/
+*.spec
+*.xlsx
+*.pdf
