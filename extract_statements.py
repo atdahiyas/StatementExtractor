@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import re
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -84,7 +84,7 @@ def extract_money_near_label(text: str, labels: Iterable[str]) -> float | None:
 
 def parse_statement_period(text: str) -> tuple[str | None, str | None]:
     patterns = [
-        r"statement\s*period\s*[:\-]?\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})\s*(?:to|\-)\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})",
+        r"(?:[A-Za-z]{3,9}\s+)?statement\s*period\s*[:\-]?\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})\s*(?:to|\-)\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})",
         r"from\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})\s*(?:to|\-)\s*([A-Za-z]{3,9}\s*\d{1,2},?\s*\d{4})",
     ]
     for pattern in patterns:
@@ -332,6 +332,62 @@ def parse_transactions_from_words(pdf_path: Path, inferred_year: int, end_month:
     return pd.DataFrame(rows)
 
 
+def parse_cibc_transactions_from_text(page_text: str, inferred_year: int, end_month: int | None) -> pd.DataFrame:
+    rows: list[dict] = []
+    for raw in page_text.splitlines():
+        line = re.sub(r"\s+", " ", raw).strip()
+        if not line:
+            continue
+        if line.startswith("Ý"):
+            continue
+        if any(
+            token in line
+            for token in [
+                "Transactions",
+                "Trans Post",
+                "date date",
+                "Your payments",
+                "Your new charges",
+                "Total payments",
+                "Total for",
+                "Spend Categories",
+                "Card number",
+                "Page ",
+            ]
+        ):
+            continue
+
+        match = re.match(
+            r"^([A-Za-z]{3}\s+\d{1,2})\s+([A-Za-z]{3}\s+\d{1,2})\s+(.+?)\s+(-?\d[\d,]*\.\d{2})$",
+            line,
+        )
+        if not match:
+            continue
+
+        trans_date_text = match.group(1)
+        post_date_text = match.group(2)
+        description = match.group(3).strip()
+        amount_text = match.group(4)
+
+        trans_date = parse_month_day(trans_date_text, inferred_year, end_month)
+        post_date = parse_month_day(post_date_text, inferred_year, end_month)
+        amount = parse_money(amount_text)
+
+        if trans_date and amount is not None:
+            rows.append(
+                {
+                    "transaction_date": trans_date,
+                    "posting_date": post_date,
+                    "description": description,
+                    "amount": amount,
+                    "category": detect_category(description),
+                    "source": "cibc_text",
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
 def parse_statement(pdf_path: Path) -> tuple[StatementSummary, pd.DataFrame]:
     with pdfplumber.open(pdf_path) as pdf:
         page_text = [(page.extract_text() or "") for page in pdf.pages]
@@ -376,14 +432,23 @@ def parse_statement(pdf_path: Path) -> tuple[StatementSummary, pd.DataFrame]:
         except ValueError:
             end_month = None
 
-    word_df = parse_transactions_from_words(pdf_path, year_for_transactions, end_month)
-    table_df = parse_transactions_from_tables(pdf_path, year_for_transactions, end_month)
-    text_df = parse_transactions_from_text(full_text, year_for_transactions, end_month)
-
-    if not word_df.empty:
-        txns = pd.concat([word_df, table_df], ignore_index=True)
+    if "CIBC Costco World Mastercard" in full_text:
+        cibc_frames = [
+            parse_cibc_transactions_from_text(page, year_for_transactions, end_month) for page in page_text
+        ]
+        word_df = pd.concat(cibc_frames, ignore_index=True) if cibc_frames else pd.DataFrame()
+        table_df = pd.DataFrame()
+        text_df = pd.DataFrame()
+        txns = word_df
     else:
-        txns = pd.concat([table_df, text_df], ignore_index=True)
+        word_df = parse_transactions_from_words(pdf_path, year_for_transactions, end_month)
+        table_df = parse_transactions_from_tables(pdf_path, year_for_transactions, end_month)
+        text_df = parse_transactions_from_text(full_text, year_for_transactions, end_month)
+
+        if not word_df.empty:
+            txns = pd.concat([word_df, table_df], ignore_index=True)
+        else:
+            txns = pd.concat([table_df, text_df], ignore_index=True)
 
     if not txns.empty:
         txns.drop_duplicates(subset=["transaction_date", "description", "amount"], inplace=True)
@@ -458,7 +523,17 @@ def discover_input_files(input_paths: list[str]) -> list[Path]:
 
 def parse_tabular_file(path: Path) -> pd.DataFrame:
     if path.suffix.lower() == ".csv":
-        df = pd.read_csv(path)
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            lines = handle.readlines()
+        header_idx = None
+        for idx, line in enumerate(lines):
+            if "Transaction Date" in line and "Description" in line:
+                header_idx = idx
+                break
+        if header_idx is not None:
+            df = pd.read_csv(path, skiprows=header_idx)
+        else:
+            df = pd.read_csv(path, header=None)
     else:
         xls = pd.ExcelFile(path)
         preferred = ["Transactions", "AllTransactions"]
@@ -481,17 +556,25 @@ def parse_tabular_file(path: Path) -> pd.DataFrame:
         df = pd.read_excel(xls, sheet_name=sheet_to_use)
 
     df.columns = [str(c).strip() for c in df.columns]
-    col_map = {
-        "transaction date": "Transaction Date",
-        "posted date": "Posted Date",
-        "posting date": "Posted Date",
-        "activity description": "Activity Description",
-        "description": "Activity Description",
-        "amount($)": "Amount($)",
-        "amount": "Amount($)",
-    }
-    normalized = {c: col_map.get(c.lower().strip(), c) for c in df.columns}
-    df.rename(columns=normalized, inplace=True)
+    if all(str(c).isdigit() for c in df.columns) and df.shape[1] >= 4:
+        date_col, desc_col, debit_col, credit_col = df.columns[:4]
+        tmp = df[[date_col, desc_col, debit_col, credit_col]].copy()
+        tmp.columns = ["Transaction Date", "Activity Description", "Debit", "Credit"]
+        tmp["Amount($)"] = tmp["Debit"].where(tmp["Debit"].notna(), -tmp["Credit"].fillna(0))
+        df = tmp[["Transaction Date", "Activity Description", "Amount($)"]].copy()
+    else:
+        col_map = {
+            "transaction date": "Transaction Date",
+            "posted date": "Posted Date",
+            "posting date": "Posted Date",
+            "activity description": "Activity Description",
+            "description": "Activity Description",
+            "transaction amount": "Amount($)",
+            "amount($)": "Amount($)",
+            "amount": "Amount($)",
+        }
+        normalized = {c: col_map.get(c.lower().strip(), c) for c in df.columns}
+        df.rename(columns=normalized, inplace=True)
 
     required = ["Transaction Date", "Activity Description", "Amount($)"]
     if not all(col in df.columns for col in required):
@@ -499,9 +582,26 @@ def parse_tabular_file(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name} is missing required columns: {', '.join(missing)}")
 
     df = df[required].copy()
-    df["Transaction Date"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date.astype("string")
+    df["Transaction Date"] = normalize_date_series(df["Transaction Date"])
     df["Amount($)"] = pd.to_numeric(df["Amount($)"].astype(str).str.replace(",", ""), errors="coerce")
     return df
+
+
+def filter_transactions_by_date(df: pd.DataFrame, date_col: str, start_date: datetime.date, end_date: datetime.date) -> pd.DataFrame:
+    if df.empty or date_col not in df.columns:
+        return df
+    parsed = pd.to_datetime(df[date_col], errors="coerce").dt.date
+    mask = (parsed >= start_date) & (parsed <= end_date)
+    return df.loc[mask].copy()
+
+
+def normalize_date_series(series: pd.Series) -> pd.Series:
+    s = series.astype(str).str.strip()
+    parsed = pd.to_datetime(s, errors="coerce")
+    mask_ymd = s.str.fullmatch(r"\d{8}")
+    if mask_ymd.any():
+        parsed.loc[mask_ymd] = pd.to_datetime(s[mask_ymd], format="%Y%m%d", errors="coerce")
+    return parsed.dt.date.astype("string")
 
 
 def main() -> None:
@@ -529,10 +629,17 @@ def main() -> None:
 
     all_summaries: list[StatementSummary] = []
     all_transactions: list[pd.DataFrame] = []
+    today = datetime.now().date()
+    first_of_current = today.replace(day=1)
+    end_date = first_of_current - timedelta(days=1)
+    start_date = end_date.replace(day=1)
 
     for input_file in input_files:
         if input_file.suffix.lower() == ".pdf":
             summary, txns = parse_statement(input_file)
+            txns = filter_transactions_by_date(txns, "transaction_date", start_date, end_date)
+            summary.detected_transactions = int(len(txns))
+            summary.total_detected_spend = float(txns[txns["amount"] > 0]["amount"].sum()) if not txns.empty else 0.0
             stem = re.sub(r"[^A-Za-z0-9._-]+", "_", input_file.stem)
             per_file_output = out_dir / f"{stem}.xlsx"
             write_excel_output(per_file_output, summary, txns)
@@ -553,6 +660,7 @@ def main() -> None:
             print(f"Processed {input_file.name} -> {per_file_output.name} ({len(txns)} transactions)")
         else:
             txns_out = parse_tabular_file(input_file)
+            txns_out = filter_transactions_by_date(txns_out, "Transaction Date", start_date, end_date)
             txns_out.insert(0, "source_file", input_file.name)
             all_transactions.append(txns_out)
             summary = StatementSummary(
